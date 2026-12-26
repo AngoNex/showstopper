@@ -9,7 +9,7 @@ local prefix = "showstopper@0.1.0"
 
 local logger = std.console.Logger( {
     title = prefix,
-    color = Color( 255, 180, 0 ),
+    color = std.color.fromRGB( 255, 180, 0 ),
     interpolation = false
 } )
 
@@ -18,7 +18,7 @@ local string = std.string
 local futures = std.futures
 local futures_run = futures.run
 
-local http_get = std.http.get
+local http_get = std.http.client.get
 
 local SteamID = std.steam.Identifier
 
@@ -32,14 +32,14 @@ local steamids = {}
 local function fetch( url )
     logger:info( "Fetching SteamIDs from '%s'", url )
 
-    local result = http_get( url )
+    local result = http_get( url ):await()
 
     if result.status ~= 200 then
         logger:error( "Failed to fetch from '%s': %s", url, result.status )
         return
     end
 
-    local data = std.encoding.json.deserialize( result.body )
+    local data = std.json.deserialize( result.body )
     if data == nil then
         logger:error( "Failed to deserialize JSON from %s", url )
         return
@@ -50,11 +50,10 @@ local function fetch( url )
     local group_data = root.groupDetails
     group_name = group_data.groupName
 
-    local member_count = group_data.memberCount
-    logger:info( "Received %s members from '%s'.", member_count, group_name )
-
     local members = root.members.steamID64
-    for i = 1, member_count, 1 do
+    logger:info( "Received %d members from '%s'.", #members, group_name )
+
+    for i = 1, #members, 1 do
         steamids[ members[ i ] ] = true
     end
 end
