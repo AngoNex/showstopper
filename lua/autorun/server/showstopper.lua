@@ -5,7 +5,7 @@ if dreamwork == nil then return end
 ---@type dreamwork.std
 local std = dreamwork.std
 
-local prefix = "showstopper@0.2.0"
+local prefix = "showstopper@0.3.0"
 
 local logger = std.console.Logger( {
     title = prefix,
@@ -15,11 +15,6 @@ local logger = std.console.Logger( {
 
 local string = std.string
 
-local futures = std.futures
-local futures_run = futures.run
-
-local http_get = std.http.client.get
-
 local SteamID = std.steam.Identifier
 
 local json = std.json
@@ -28,11 +23,17 @@ local RETRY_DELAY = 30
 local REQUEST_TIMEOUT = 20
 local CACHE_PATH = "showstopper.json"
 
+--- Seconds between "still waiting" messages, and after which a request without any answer is started again.
+local WAITING_DELAY = 5
+local HUNG_DELAY = 40
+
 local group_name = "unknown"
 
 --- `nil` until a list is loaded from the url or from the disk cache.
 ---@type table<string, boolean> | nil
 local steamids
+local member_count = 0
+local list_source = "not loaded"
 
 local current_url = ""
 
@@ -40,16 +41,20 @@ local current_url = ""
 local request_id = 0
 local is_fetching = false
 local is_fresh = false
+local request_time = 0
+local last_error = "none"
 
 ---@param members string[]
 ---@param name string
-local function setMembers( members, name )
+---@param source string
+local function setMembers( members, name, source )
     local result = {}
     for i = 1, #members, 1 do
         result[ members[ i ] ] = true
     end
 
     steamids, group_name = result, name
+    member_count, list_source = #members, source
 end
 
 --- Loads the last successfully received list, used while the url is not available.
@@ -61,23 +66,15 @@ local function loadCache( url )
     local success, data = pcall( json.deserialize, content )
     if not success or data == nil or data.url ~= url or data.members == nil or #data.members == 0 then return end
 
-    setMembers( data.members, data.group )
-    logger:info( "Loaded %d members of '%s' from the cache.", #data.members, group_name )
+    setMembers( data.members, data.group, "disk cache" )
+    logger:info( "READY: %d members of '%s' loaded from the disk cache, waiting for a fresh list.", member_count, group_name )
 end
 
----@param url string
+---@param body string
 ---@return string[] members
 ---@return string name
----@async
-local function fetch( url )
-    logger:info( "Fetching SteamIDs from '%s'", url )
-
-    local result = http_get( url, nil, REQUEST_TIMEOUT ):await()
-    if result.status ~= 200 then
-        error( "http status " .. tostring( result.status ), 0 )
-    end
-
-    local data = json.deserialize( result.body )
+local function parse( body )
+    local data = json.deserialize( body )
     local root = data ~= nil and data.memberList or nil
     if root == nil or root.members == nil or root.groupDetails == nil then
         error( "unexpected response format", 0 )
@@ -91,6 +88,43 @@ local function fetch( url )
     return members, root.groupDetails.groupName
 end
 
+--- Calls the callback once, with `true, members, name` or `false, reason`.
+---
+--- Uses the engine client: `chttp` and `reqwest` are answered only while the server ticks, and an empty server does not.
+---@param url string
+---@param callback fun( ok: boolean, members: string[] | string, name: string? )
+local function fetch( url, callback )
+    logger:info( "Fetching SteamIDs from '%s'", url )
+
+    local is_done = false
+    local function finish( ... )
+        if is_done then return end
+        is_done = true
+        callback( ... )
+    end
+
+    local is_sent = HTTP( {
+        method = "GET",
+        url = url,
+        timeout = REQUEST_TIMEOUT,
+        success = function( code, body )
+            if code ~= 200 then
+                finish( false, "http status " .. code )
+                return
+            end
+
+            finish( pcall( parse, body ) )
+        end,
+        failed = function( reason )
+            finish( false, reason )
+        end
+    } )
+
+    if is_sent == false then
+        finish( false, "the request was not sent" )
+    end
+end
+
 local function request()
     local url = current_url
 
@@ -98,24 +132,32 @@ local function request()
     local id = request_id
 
     is_fetching = true
+    request_time = SysTime()
     timer.Remove( "ShowStopper.Retry" )
 
-    futures_run( fetch, function( ok, members, name )
+    timer.Create( "ShowStopper.Waiting", WAITING_DELAY, 0, function()
+        logger:info( "Still waiting for the member list, %d seconds passed.", math.floor( SysTime() - request_time ) )
+    end )
+
+    fetch( url, function( ok, members, name )
         if id ~= request_id then return end
         is_fetching = false
+        timer.Remove( "ShowStopper.Waiting" )
 
         if not ok then
+            last_error = tostring( members )
             logger:error( "Failed to update SteamIDs from '%s': '%s', next try in %d seconds.", url, tostring( members ), RETRY_DELAY )
             timer.Create( "ShowStopper.Retry", RETRY_DELAY, 1, request )
             return
         end
 
         is_fresh = true
-        setMembers( members, name )
-        logger:info( "Received %d members from '%s'.", #members, group_name )
+        last_error = "none"
+        setMembers( members, name, "url" )
+        logger:info( "READY: %d members of '%s' loaded in %.2f seconds.", member_count, group_name, SysTime() - request_time )
 
         file.Write( CACHE_PATH, util.TableToJSON( { url = url, group = name, members = members } ) )
-    end, url )
+    end )
 end
 
 local function update( url )
@@ -123,7 +165,9 @@ local function update( url )
     current_url = url
     is_fetching, is_fresh = false, false
     steamids, group_name = nil, "unknown"
+    member_count, list_source, last_error = 0, "not loaded", "none"
     timer.Remove( "ShowStopper.Retry" )
+    timer.Remove( "ShowStopper.Waiting" )
 
     if string.isEmpty( url ) then
         logger:warn( "SteamIDs not updated, 'showstopper_url' is empty!" )
@@ -136,15 +180,29 @@ end
 
 local showstopper_url = CreateConVar( "showstopper_url", "https://raw.githubusercontent.com/The-Alium/satellite/refs/heads/main/members.json", FCVAR_ARCHIVE, "The URL to fetch steamid's from." )
 
-update( showstopper_url:GetString() )
+logger:info( "Loaded, the member list is requested on the first tick." )
+
+-- the engine does not send http requests before the first tick
+hook.Add( "Tick", "ShowStopper", function()
+    hook.Remove( "Tick", "ShowStopper" )
+
+    if current_url == "" then
+        update( showstopper_url:GetString() )
+    end
+end )
 
 cvars.AddChangeCallback( "showstopper_url", function( _, __, value )
     update( value )
 end, "ShowStopper" )
 
 hook.Add( "CheckPassword", "ShowStopper", function( player_steamid64, player_ip, server_password, client_password, player_name )
-    -- timers do not run on a hibernating server, so a connecting player also restarts a failed update
-    if not is_fresh and not is_fetching and not string.isEmpty( current_url ) then
+    -- timers do not run on a hibernating server, so a connecting player also restarts a failed or hung update
+    local is_hung = is_fetching and SysTime() - request_time > HUNG_DELAY
+    if is_hung then
+        logger:warn( "No answer to the request for %d seconds, starting it again.", math.floor( SysTime() - request_time ) )
+    end
+
+    if not is_fresh and ( is_hung or not is_fetching ) and not string.isEmpty( current_url ) then
         request()
     end
 
@@ -161,3 +219,15 @@ hook.Add( "CheckPassword", "ShowStopper", function( player_steamid64, player_ip,
     logger:info( "Access denied to %s (%s) connected by IPv4: %s", SteamID.from64( player_steamid64 ):toSteam3(), player_name, player_ip )
     return false, string.format( "-/-> Access Denied -/->\n\nSorry '%s' but in order to connect to '%s' you must be a member of the Steam Group '%s'.\n\n%s", player_name, cvars.String( "hostname", "unknown" ), group_name, prefix )
 end )
+
+concommand.Add( "showstopper_status", function( ply )
+    if ply:IsValid() then return end
+
+    logger:info( "Members: %d, group: '%s', source: %s.", member_count, group_name, list_source )
+    logger:info( "Url: '%s', request: %s, last error: '%s'.", current_url, is_fetching and string.format( "waiting for %d seconds", math.floor( SysTime() - request_time ) ) or "idle", last_error )
+end, nil, "Prints the state of the Steam Group member list." )
+
+concommand.Add( "showstopper_update", function( ply )
+    if ply:IsValid() then return end
+    update( showstopper_url:GetString() )
+end, nil, "Loads the Steam Group member list again." )
